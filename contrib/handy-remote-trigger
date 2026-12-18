@@ -82,6 +82,17 @@ toggle() {
 current=$(last_action)
 if [ -z "$current" ]; then
     current=$(cat "$state_dir/state" 2>/dev/null || true)
+    # Apply the same 5-minute staleness cutoff as last_action(): a leftover
+    # "start" (e.g. after a suspend/disconnect or log rotation) is not a live
+    # press and must not trigger a spurious stop+start double toggle.
+    if [ "$current" = start ]; then
+        since=$(cat "$state_dir/since" 2>/dev/null || echo 0)
+        case "$since" in '' | *[!0-9]*) since=0 ;; esac
+        now=$(date +%s)
+        if [ "$since" -eq 0 ] || [ $((now - since)) -gt 300 ]; then
+            current=stop
+        fi
+    fi
 fi
 
 if [ "$current" = "$action" ]; then
