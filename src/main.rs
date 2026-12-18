@@ -115,32 +115,131 @@ fn instance_suffix(ble_name: &str, address: &str) -> String {
     from_name
 }
 
-/// Wait for device to be connected, using event stream if possible.
-async fn ensure_connected(device: &bluer::Device) {
-    match device.is_connected().await {
-        Ok(true) => return,
+/// Outcome of waiting for a known BLE device to connect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectionWait {
+    /// Device is connected.
+    Connected,
+    /// The device or its BlueZ adapter object was removed (e.g. a USB Bluetooth
+    /// adapter re-enumerated from `hci0` to `hci1` after suspend/resume). The
+    /// caller must re-resolve the adapter and rediscover the device.
+    Removed,
+}
+
+/// Returns `true` if a `bluer::Error` indicates the BlueZ D-Bus object no longer exists.
+fn is_object_removed_bluer(e: &bluer::Error) -> bool {
+    matches!(
+        e.kind,
+        bluer::ErrorKind::NotFound | bluer::ErrorKind::DoesNotExist
+    )
+}
+
+/// Returns `true` if an `anyhow::Error` chain contains a missing/removed BlueZ object error.
+fn is_object_removed(e: &anyhow::Error) -> bool {
+    e.chain()
+        .any(|cause| cause.downcast_ref::<bluer::Error>().is_some_and(is_object_removed_bluer))
+}
+
+/// Core wait loop for [`ensure_connected`], parameterized for unit testing.
+///
+/// The caller must subscribe to `events` *before* calling this function so a
+/// `Connected(true)` transition between the initial check and subscribing is
+/// never missed. While waiting on `events`, `check_connected` is also polled at
+/// `poll_interval` so a stale object whose `InterfacesRemoved` signal was
+/// emitted before subscribing (e.g. after suspend/resume re-enumerated
+/// `hci0` -> `hci1`) is detected promptly instead of blocking forever.
+async fn wait_for_connection_inner<Check, CheckFut, EvStream>(
+    mut check_connected: Check,
+    events: Option<EvStream>,
+    poll_interval: Duration,
+) -> ConnectionWait
+where
+    Check: FnMut() -> CheckFut,
+    CheckFut: std::future::Future<Output = std::result::Result<bool, bluer::Error>>,
+    EvStream: futures::Stream<Item = bluer::DeviceEvent> + Unpin,
+{
+    match check_connected().await {
+        Ok(true) => return ConnectionWait::Connected,
+        Err(e) if is_object_removed_bluer(&e) => {
+            tracing::warn!("Device or adapter object removed: {e}");
+            return ConnectionWait::Removed;
+        }
         Err(e) => tracing::warn!("is_connected() failed, assuming disconnected: {e}"),
-        _ => {}
+        Ok(false) => {}
     }
+
     tracing::info!("Waiting for device to connect...");
-    if let Ok(mut events) = device.events().await {
-        while let Some(event) = futures::StreamExt::next(&mut events).await {
-            if let bluer::DeviceEvent::PropertyChanged(bluer::DeviceProperty::Connected(true)) =
-                event
-            {
-                return;
+
+    let mut ticker = tokio::time::interval(poll_interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate first tick so we wait one full interval.
+    ticker.tick().await;
+
+    if let Some(mut events) = events {
+        loop {
+            tokio::select! {
+                event = futures::StreamExt::next(&mut events) => {
+                    match event {
+                        Some(bluer::DeviceEvent::PropertyChanged(
+                            bluer::DeviceProperty::Connected(true),
+                        )) => return ConnectionWait::Connected,
+                        Some(_) => {}
+                        None => {
+                            // In BlueR, the device event stream ends when the
+                            // device or its adapter is removed from BlueZ.
+                            match check_connected().await {
+                                Ok(true) => return ConnectionWait::Connected,
+                                Err(e) if is_object_removed_bluer(&e) => {
+                                    tracing::warn!("Device event stream ended and object is gone: {e}");
+                                    return ConnectionWait::Removed;
+                                }
+                                Ok(false) => {
+                                    tracing::warn!("Device event stream ended; falling back to polling");
+                                    break;
+                                }
+                                Err(e) => {
+                                    tracing::warn!("Device event stream ended ({e}); falling back to polling");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ = ticker.tick() => {
+                    match check_connected().await {
+                        Ok(true) => return ConnectionWait::Connected,
+                        Err(e) if is_object_removed_bluer(&e) => {
+                            tracing::warn!("Device or adapter object removed while waiting: {e}");
+                            return ConnectionWait::Removed;
+                        }
+                        Err(e) => tracing::warn!("is_connected() poll failed: {e}"),
+                        Ok(false) => {}
+                    }
+                }
             }
         }
     }
+
     // Fallback: poll
     loop {
-        tokio::time::sleep(RETRY_DELAY).await;
-        match device.is_connected().await {
-            Ok(true) => return,
+        ticker.tick().await;
+        match check_connected().await {
+            Ok(true) => return ConnectionWait::Connected,
+            Err(e) if is_object_removed_bluer(&e) => {
+                tracing::warn!("Device or adapter object removed while polling: {e}");
+                return ConnectionWait::Removed;
+            }
             Err(e) => tracing::warn!("is_connected() poll failed: {e}"),
-            _ => {}
+            Ok(false) => {}
         }
     }
+}
+
+/// Wait for device to be connected, or report if the device/adapter was removed.
+async fn ensure_connected(device: &bluer::Device) -> ConnectionWait {
+    // Subscribe before checking is_connected() to avoid missing a transition.
+    let events = device.events().await.ok().map(Box::pin);
+    wait_for_connection_inner(|| device.is_connected(), events, RETRY_DELAY).await
 }
 
 /// Check if an error indicates the device is locked by another instance.
@@ -242,11 +341,6 @@ async fn main() -> anyhow::Result<()> {
 
     // Connect to BlueZ
     let session = bluer::Session::new().await?;
-    let adapter = match &cli.adapter {
-        Some(name) => session.adapter(name)?,
-        None => session.default_adapter().await?,
-    };
-    tracing::info!("Using adapter: {}", adapter.name());
 
     let filter_addr: Option<bluer::Address> = cli
         .device
@@ -260,31 +354,64 @@ async fn main() -> anyhow::Result<()> {
 
     // Addresses to skip during auto-discovery (locked by another instance).
     let mut excluded_addrs: HashSet<bluer::Address> = HashSet::new();
+    let mut last_adapter_name: Option<String> = None;
 
-    // Outer loop: discover → connect → session. Restarts on lock errors in auto mode.
+    // Outer loop: resolve adapter → discover → connect → session.
+    // Re-resolves the adapter on each cycle so USB/BLE resets (e.g. hci0 → hci1
+    // after suspend/resume) recover automatically.
     'discover: loop {
-        // Find ATVV device (retries until found, interruptible by ctrl+c)
-        let excluded_vec: Vec<bluer::Address> = excluded_addrs.iter().copied().collect();
-        let device = loop {
-            tokio::select! {
-                result = ble::find_atvv_device(&adapter, filter_addr, &excluded_vec) => {
-                    match result {
-                        Ok(device) => break device,
-                        Err(e) => {
-                            tracing::info!("No ATVV device found ({e}), retrying in 5s...");
-                            tokio::time::sleep(DISCOVERY_RETRY_DELAY).await;
+        let adapter = match &cli.adapter {
+            Some(name) => session.adapter(name)?,
+            None => match session.default_adapter().await {
+                Ok(adapter) => adapter,
+                Err(e) => {
+                    tracing::info!("No Bluetooth adapter found ({e}), retrying in 5s...");
+                    tokio::select! {
+                        _ = tokio::time::sleep(DISCOVERY_RETRY_DELAY) => continue 'discover,
+                        _ = tokio::signal::ctrl_c() => {
+                            tracing::info!("Shutting down");
+                            return Ok(());
                         }
                     }
                 }
-                _ = tokio::signal::ctrl_c() => {
-                    tracing::info!("Shutting down");
-                    return Ok(());
+            },
+        };
+        if last_adapter_name.as_deref() != Some(adapter.name()) {
+            tracing::info!("Using adapter: {}", adapter.name());
+            last_adapter_name = Some(adapter.name().to_string());
+        }
+
+        // Find ATVV device (retries via outer loop so adapter changes are noticed)
+        let excluded_vec: Vec<bluer::Address> = excluded_addrs.iter().copied().collect();
+        let device = tokio::select! {
+            result = ble::find_atvv_device(&adapter, filter_addr, &excluded_vec) => {
+                match result {
+                    Ok(device) => device,
+                    Err(e) => {
+                        tracing::info!("No ATVV device found ({e}), retrying in 5s...");
+                        tokio::select! {
+                            _ = tokio::time::sleep(DISCOVERY_RETRY_DELAY) => continue 'discover,
+                            _ = tokio::signal::ctrl_c() => {
+                                tracing::info!("Shutting down");
+                                return Ok(());
+                            }
+                        }
+                    }
                 }
+            }
+            _ = tokio::signal::ctrl_c() => {
+                tracing::info!("Shutting down");
+                return Ok(());
             }
         };
 
         tokio::select! {
-            _ = ensure_connected(&device) => {}
+            wait = ensure_connected(&device) => {
+                if wait == ConnectionWait::Removed {
+                    tracing::warn!("Device or adapter removed before connection; rediscovering...");
+                    continue 'discover;
+                }
+            }
             _ = tokio::signal::ctrl_c() => {
                 tracing::info!("Shutting down");
                 return Ok(());
@@ -300,11 +427,23 @@ async fn main() -> anyhow::Result<()> {
                             tracing::info!("ATVV characteristics resolved");
                             break c;
                         }
+                        Err(e) if is_object_removed(&e) => {
+                            tracing::warn!(
+                                "Device or adapter removed while resolving characteristics ({e}); rediscovering..."
+                            );
+                            continue 'discover;
+                        }
                         Err(e) => {
                             tracing::warn!(
                                 "Failed to resolve characteristics ({e}), retrying in 2s..."
                             );
-                            tokio::time::sleep(RETRY_DELAY).await;
+                            tokio::select! {
+                                _ = tokio::time::sleep(RETRY_DELAY) => {}
+                                _ = tokio::signal::ctrl_c() => {
+                                    tracing::info!("Shutting down");
+                                    return Ok(());
+                                }
+                            }
                         }
                     }
                 }
@@ -354,7 +493,7 @@ async fn main() -> anyhow::Result<()> {
 
         // Set up D-Bus control interface (if feature and CLI allow).
         #[cfg(feature = "dbus")]
-        let (mut dbus_cmd_rx, _dbus_conn) = if !cli.no_dbus {
+        let (mut dbus_cmd_rx, dbus_conn) = if !cli.no_dbus {
             #[cfg(feature = "dbus")]
             let device_addr = device.address().to_string();
             let info = dbus::DaemonInfo {
@@ -407,8 +546,19 @@ async fn main() -> anyhow::Result<()> {
                                     device.address()
                                 );
                                 excluded_addrs.insert(device.address());
-                                continue 'discover;
+                                break;
                             }
+                        }
+                        if is_object_removed(&e)
+                            || matches!(
+                                device.is_connected().await,
+                                Err(ref be) if is_object_removed_bluer(be)
+                            )
+                        {
+                            tracing::warn!(
+                                "Device or adapter removed during negotiation ({e}); rediscovering..."
+                            );
+                            break;
                         }
                         tracing::error!("Negotiation failed: {e}");
                         tokio::select! {
@@ -540,7 +690,7 @@ async fn main() -> anyhow::Result<()> {
                             device.address()
                         );
                         excluded_addrs.insert(device.address());
-                        continue 'discover;
+                        break;
                     }
                 }
                 Err(e) => tracing::warn!("Session error: {e}"),
@@ -551,8 +701,14 @@ async fn main() -> anyhow::Result<()> {
 
             // Wait for device to reconnect (C1: interruptible by ctrl+c)
             tokio::select! {
-                _ = ensure_connected(&device) => {
-                    tracing::info!("Device reconnected");
+                wait = ensure_connected(&device) => {
+                    match wait {
+                        ConnectionWait::Connected => tracing::info!("Device reconnected"),
+                        ConnectionWait::Removed => {
+                            tracing::warn!("Device or adapter removed; rediscovering...");
+                            break;
+                        }
+                    }
                 }
                 _ = tokio::signal::ctrl_c() => {
                     tracing::info!("Interrupted during reconnection, shutting down");
@@ -563,7 +719,7 @@ async fn main() -> anyhow::Result<()> {
             // Re-resolve characteristics (handles may change after reconnect)
             // Also re-run vendor handshake since some devices (e.g. Philips) reset their
             // ATVV-ready state on reconnect.
-            chars = loop {
+            let Some(new_chars) = (loop {
                 tokio::select! {
                     result = ble::resolve_chars(&device) => {
                         match result {
@@ -577,13 +733,25 @@ async fn main() -> anyhow::Result<()> {
                                         None
                                     }
                                 };
-                                break c;
+                                break Some(c);
+                            }
+                            Err(e) if is_object_removed(&e) => {
+                                tracing::warn!(
+                                    "Device or adapter removed while re-resolving characteristics ({e}); rediscovering..."
+                                );
+                                break None;
                             }
                             Err(e) => {
                                 tracing::warn!(
                                     "Failed to re-resolve characteristics ({e}), retrying in 2s..."
                                 );
-                                tokio::time::sleep(RETRY_DELAY).await;
+                                tokio::select! {
+                                    _ = tokio::time::sleep(RETRY_DELAY) => {}
+                                    _ = tokio::signal::ctrl_c() => {
+                                        tracing::info!("Interrupted during characteristic resolution, shutting down");
+                                        break 'discover;
+                                    }
+                                }
                             }
                         }
                     }
@@ -592,7 +760,18 @@ async fn main() -> anyhow::Result<()> {
                         break 'discover;
                     }
                 }
+            }) else {
+                break;
             };
+            chars = new_chars;
+        }
+
+        // Release the D-Bus bus name synchronously before re-entering discovery
+        // so the next iteration cannot hit NameAlreadyOwned while the signal
+        // forwarding task is still winding down.
+        #[cfg(feature = "dbus")]
+        if let Some(conn) = dbus_conn {
+            let _ = conn.close().await;
         }
     }
 
@@ -601,7 +780,22 @@ async fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{instance_suffix, sanitize_name};
+    use super::{
+        instance_suffix, is_object_removed, sanitize_name, wait_for_connection_inner,
+        ConnectionWait,
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::time::Duration;
+
+    fn bluer_err(kind: bluer::ErrorKind) -> bluer::Error {
+        bluer::Error {
+            kind,
+            message: String::new(),
+        }
+    }
 
     #[test]
     fn sanitize_name_replaces_spaces_with_hyphens() {
@@ -648,5 +842,109 @@ mod tests {
             instance_suffix("2nd Remote", "C0:5D:39:C3:45:D1"),
             "dev-2nd-remote"
         );
+    }
+
+    #[test]
+    fn is_object_removed_detects_wrapped_bluer_not_found() {
+        let not_found: anyhow::Error =
+            anyhow::Error::new(bluer_err(bluer::ErrorKind::NotFound)).context("resolving chars");
+        assert!(is_object_removed(&not_found));
+
+        let does_not_exist: anyhow::Error =
+            anyhow::Error::new(bluer_err(bluer::ErrorKind::DoesNotExist)).context("negotiate");
+        assert!(is_object_removed(&does_not_exist));
+
+        let other: anyhow::Error =
+            anyhow::Error::new(bluer_err(bluer::ErrorKind::NotPermitted)).context("acquire");
+        assert!(!is_object_removed(&other));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_returns_removed_immediately_when_object_already_gone() {
+        // Simulates BlueZ removing hci0 before ensure_connected() runs:
+        // device.events() succeeds on the stale path and never yields, while
+        // is_connected() returns NotFound.
+        let pending_events = futures::stream::pending::<bluer::DeviceEvent>();
+        let outcome = wait_for_connection_inner(
+            || async { Err(bluer_err(bluer::ErrorKind::NotFound)) },
+            Some(pending_events),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(outcome, ConnectionWait::Removed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_returns_removed_when_event_stream_ends_and_object_is_gone() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let empty_events = futures::stream::empty::<bluer::DeviceEvent>();
+        let outcome = wait_for_connection_inner(
+            move || {
+                let n = calls_ref.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        Ok(false)
+                    } else {
+                        Err(bluer_err(bluer::ErrorKind::NotFound))
+                    }
+                }
+            },
+            Some(empty_events),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(outcome, ConnectionWait::Removed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_detects_object_removal_on_poll_tick_even_if_events_stay_open() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let pending_events = futures::stream::pending::<bluer::DeviceEvent>();
+        let outcome = wait_for_connection_inner(
+            move || {
+                let n = calls_ref.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        Ok(false)
+                    } else {
+                        Err(bluer_err(bluer::ErrorKind::NotFound))
+                    }
+                }
+            },
+            Some(pending_events),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(outcome, ConnectionWait::Removed);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_returns_connected_on_property_changed_event() {
+        let events = futures::stream::iter(vec![
+            bluer::DeviceEvent::PropertyChanged(bluer::DeviceProperty::Connected(false)),
+            bluer::DeviceEvent::PropertyChanged(bluer::DeviceProperty::Connected(true)),
+        ]);
+        let outcome = wait_for_connection_inner(
+            || async { Ok(false) },
+            Some(events),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(outcome, ConnectionWait::Connected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_returns_connected_immediately_if_already_connected() {
+        let pending_events = futures::stream::pending::<bluer::DeviceEvent>();
+        let outcome = wait_for_connection_inner(
+            || async { Ok(true) },
+            Some(pending_events),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(outcome, ConnectionWait::Connected);
     }
 }
